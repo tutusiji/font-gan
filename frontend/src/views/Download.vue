@@ -1,0 +1,121 @@
+<template>
+  <div class="download-page">
+    <el-card>
+      <template #header>
+        <div class="card-header">
+          <span>下载字体</span>
+        </div>
+      </template>
+
+      <div v-if="project" class="project-info">
+        <el-descriptions :column="2" border>
+          <el-descriptions-item label="项目名称">{{ project.name }}</el-descriptions-item>
+          <el-descriptions-item label="状态">
+            <el-tag :type="project.status === 'completed' ? 'success' : 'info'">
+              {{ statusText }}
+            </el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="已识别字符">{{ project.recognized_chars }}</el-descriptions-item>
+          <el-descriptions-item label="已生成字符">{{ project.generated_chars }}</el-descriptions-item>
+        </el-descriptions>
+      </div>
+
+      <div v-if="project?.font_ready" class="download-actions">
+        <el-result
+          icon="success"
+          title="字体已生成"
+          sub-title="您的手写字体已准备就绪，可以下载使用"
+        >
+          <template #extra>
+            <el-button type="primary" size="large" @click="downloadFont">
+              下载 TTF 字体文件
+            </el-button>
+            <el-button size="large" @click="$router.push(`/project/${projectId}/preview`)">
+              返回预览
+            </el-button>
+          </template>
+        </el-result>
+
+        <el-card style="margin-top: 20px;">
+          <template #header>
+            <span>安装说明</span>
+          </template>
+          <el-steps direction="vertical" :active="3">
+            <el-step title="下载字体" description="点击上方按钮下载 TTF 文件" />
+            <el-step title="安装字体">
+              <template #description>
+                <p>Windows：右键 TTF 文件 → 安装</p>
+                <p>Mac：双击 TTF 文件 → 安装字体</p>
+              </template>
+            </el-step>
+            <el-step title="使用字体" description="在 Word、Photoshop、微信等应用中选择手写字体" />
+            <el-step title="分享字体" description="将 TTF 文件发送给朋友，他们也可以使用你的手写字体" />
+          </el-steps>
+        </el-card>
+      </div>
+
+      <div v-else class="no-font">
+        <el-empty description="字体尚未生成">
+          <el-button type="primary" @click="$router.push(`/project/${projectId}/preview`)">
+            去生成字体
+          </el-button>
+        </el-empty>
+      </div>
+    </el-card>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, computed, onMounted } from 'vue'
+import { useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
+import { getProject, getDownloadUrl, type Project } from '../api'
+
+const route = useRoute()
+const projectId = route.params.id as string
+
+const project = ref<Project | null>(null)
+
+const statusText = computed(() => {
+  const map: Record<string, string> = {
+    pending: '等待中',
+    processing: '处理中',
+    completed: '已完成',
+    failed: '失败',
+  }
+  return map[project.value?.status || ''] || project.value?.status
+})
+
+onMounted(async () => {
+  try {
+    const { data } = await getProject(projectId)
+    project.value = data
+  } catch {
+    ElMessage.error('项目不存在')
+  }
+})
+
+const downloadFont = () => {
+  window.open(getDownloadUrl(projectId), '_blank')
+}
+</script>
+
+<style scoped>
+.card-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.project-info {
+  margin-bottom: 24px;
+}
+
+.download-actions {
+  margin-top: 20px;
+}
+
+.no-font {
+  padding: 40px 0;
+}
+</style>
