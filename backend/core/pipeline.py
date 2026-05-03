@@ -113,7 +113,8 @@ class FontPipeline:
         return self._projects[project_id]
 
     async def process_upload(
-        self, project_id: str, image: np.ndarray, filename: str
+        self, project_id: str, image: np.ndarray, filename: str,
+        skip_ocr: bool = False,
     ) -> dict:
         """Process an uploaded handwriting image."""
         project = self.get_project(project_id)
@@ -125,6 +126,16 @@ class FontPipeline:
             import cv2
             cv2.imwrite(str(save_path), image)
             project.uploaded_images.append(filename)
+
+            if skip_ocr:
+                project.status = TaskStatus.COMPLETED
+                project.message = f"Image uploaded: {filename}"
+                return {
+                    "filename": filename,
+                    "characters_found": 0,
+                    "unique_characters": len(project.recognized_chars),
+                    "characters": [],
+                }
 
             chars = self._ocr.recognize_characters(image, filename)
 
@@ -372,6 +383,7 @@ class FontPipeline:
             "progress": round(project.progress, 3),
             "message": project.message,
             "uploaded_images": len(project.uploaded_images),
+            "uploaded_filenames": list(project.uploaded_images),
             "recognized_chars": len(project.recognized_chars),
             "generated_chars": len(project.generated_chars),
             "font_ready": project.font_path is not None,

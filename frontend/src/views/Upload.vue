@@ -53,44 +53,7 @@
           :disabled="fileList.length === 0"
           @click="handleUpload"
         >
-          开始识别 ({{ fileList.length }} 张照片)
-        </el-button>
-      </div>
-    </el-card>
-
-    <!-- Upload results -->
-    <el-card v-if="results.length > 0" style="margin-top: 20px;">
-      <template #header>
-        <div class="card-header">
-          <span>识别结果</span>
-          <el-tag type="success">共识别 {{ totalChars }} 个字符</el-tag>
-        </div>
-      </template>
-
-      <div v-for="result in results" :key="result.filename" class="result-item">
-        <h4>{{ result.filename }}</h4>
-        <p>检测到 {{ result.characters_found }} 个字符</p>
-        <div class="char-tags">
-          <el-tag
-            v-for="c in result.characters.slice(0, 50)"
-            :key="c.char"
-            size="small"
-            :type="c.confidence > 0.8 ? 'success' : c.confidence > 0.5 ? 'warning' : 'danger'"
-          >
-            {{ c.char }}
-          </el-tag>
-          <el-tag v-if="result.characters.length > 50" size="small" type="info">
-            +{{ result.characters.length - 50 }} 更多
-          </el-tag>
-        </div>
-      </div>
-
-      <div class="actions" style="margin-top: 20px;">
-        <el-button @click="$router.push(`/project/${projectId}/characters`)">
-          查看并修正识别结果
-        </el-button>
-        <el-button type="primary" @click="$router.push(`/project/${projectId}/preview`)">
-          直接生成预览字体
+          上传并开始标注 ({{ fileList.length }} 张照片)
         </el-button>
       </div>
     </el-card>
@@ -98,22 +61,18 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, onMounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { getProject, uploadImages, type Project, type UploadResult } from '../api'
+import { getProject, uploadImages, type Project } from '../api'
 
 const route = useRoute()
+const router = useRouter()
 const projectId = route.params.id as string
 
 const project = ref<Project | null>(null)
 const fileList = ref<File[]>([])
 const uploading = ref(false)
-const results = ref<UploadResult[]>([])
-
-const totalChars = computed(() =>
-  results.value.reduce((sum, r) => sum + r.unique_characters, 0)
-)
 
 onMounted(async () => {
   try {
@@ -138,10 +97,10 @@ const handleUpload = async () => {
 
   uploading.value = true
   try {
-    const { data } = await uploadImages(projectId, fileList.value)
-    results.value = data
-    ElMessage.success(`成功识别 ${totalChars.value} 个字符`)
+    await uploadImages(projectId, fileList.value, true)
+    ElMessage.success('图片上传成功，请在标注页面画框识别文字')
     fileList.value = []
+    router.push(`/project/${projectId}/characters`)
   } catch (err: any) {
     ElMessage.error(err.response?.data?.detail || '上传失败')
   } finally {
@@ -164,26 +123,5 @@ const handleUpload = async () => {
 .actions {
   text-align: center;
   margin-top: 20px;
-}
-
-.result-item {
-  padding: 12px 0;
-  border-bottom: 1px solid #eee;
-}
-
-.result-item:last-child {
-  border-bottom: none;
-}
-
-.result-item h4 {
-  margin-bottom: 4px;
-  color: #333;
-}
-
-.char-tags {
-  margin-top: 8px;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
 }
 </style>

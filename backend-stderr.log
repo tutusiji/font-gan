@@ -1,0 +1,8 @@
+INFO:     Will watch for changes in these directories: ['D:\\CodeLab\\font-gen\\backend']
+INFO:     Uvicorn running on http://0.0.0.0:8000 (Press CTRL+C to quit)
+INFO:     Started reloader process [56152] using WatchFiles
+INFO:     Started server process [34104]
+INFO:     Waiting for application startup.
+2026-05-03 22:51:57,180 [INFO] main: Initializing Font Generation Pipeline...
+2026-05-03 22:51:57,181 [INFO] main: Pipeline ready
+INFO:     Application startup complete.

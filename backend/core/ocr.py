@@ -52,9 +52,8 @@ class CharacterInfo:
 class OCRService:
     """PaddleOCR service for Chinese text detection and recognition."""
 
-    def __init__(self, lang: str = "ch", use_gpu: bool = True):
+    def __init__(self, lang: str = "ch"):
         self.lang = lang
-        self.use_gpu = use_gpu
         self._ocr = None
 
     def _get_ocr(self):
@@ -64,7 +63,6 @@ class OCRService:
             self._ocr = PaddleOCR(
                 use_angle_cls=True,
                 lang=self.lang,
-                use_gpu=self.use_gpu,
                 show_log=False,
             )
         return self._ocr

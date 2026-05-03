@@ -67,44 +67,31 @@
       </div>
     </el-card>
 
-    <!-- Preview result -->
-    <el-card v-if="fontReady" style="margin-top: 20px;">
-      <template #header>
-        <div class="card-header">
-          <span>字体预览</span>
-          <el-button type="primary" @click="$router.push(`/project/${projectId}/download`)">
-            下载字体
+    <!-- Completion card with auto-redirect countdown -->
+    <el-card v-if="completed" style="margin-top: 20px;">
+      <el-result
+        icon="success"
+        title="字体生成完成！"
+        :sub-title="`${countdown} 秒后自动跳转到预览页面...`"
+      >
+        <template #extra>
+          <el-button type="primary" size="large" @click="goToDownload">
+            立即前往预览
           </el-button>
-        </div>
-      </template>
-
-      <div class="preview-controls">
-        <el-input
-          v-model="previewText"
-          placeholder="输入预览文字"
-          size="large"
-        />
-      </div>
-
-      <div class="preview-frame">
-        <iframe
-          :src="previewUrl"
-          frameborder="0"
-          width="100%"
-          height="400"
-        ></iframe>
-      </div>
+        </template>
+      </el-result>
     </el-card>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useRoute } from 'vue-router'
+import { ref, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { getProject, generateFont, getPreviewUrl, type Project } from '../api'
+import { getProject, generateFont, type Project } from '../api'
 
 const route = useRoute()
+const router = useRouter()
 const projectId = route.params.id as string
 
 const project = ref<Project | null>(null)
@@ -115,20 +102,20 @@ const batchSize = ref(8)
 const generating = ref(false)
 const progress = ref(0)
 const statusMessage = ref('')
-const fontReady = ref(false)
-const previewText = ref('天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏')
+const completed = ref(false)
+const countdown = ref(5)
 
 let pollTimer: number | null = null
-
-const previewUrl = computed(() =>
-  fontReady.value ? getPreviewUrl(projectId, previewText.value) : ''
-)
+let countdownTimer: number | null = null
 
 onMounted(async () => {
   try {
     const { data } = await getProject(projectId)
     project.value = data
-    fontReady.value = data.font_ready
+    if (data.font_ready) {
+      completed.value = true
+      startCountdown()
+    }
   } catch {
     ElMessage.error('项目不存在')
   }
@@ -136,7 +123,23 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
+  if (countdownTimer) clearInterval(countdownTimer)
 })
+
+function goToDownload() {
+  router.push(`/project/${projectId}/download`)
+}
+
+function startCountdown() {
+  countdown.value = 5
+  countdownTimer = window.setInterval(() => {
+    countdown.value--
+    if (countdown.value <= 0) {
+      if (countdownTimer) clearInterval(countdownTimer)
+      goToDownload()
+    }
+  }, 1000)
+}
 
 const pollStatus = () => {
   pollTimer = window.setInterval(async () => {
@@ -148,9 +151,10 @@ const pollStatus = () => {
 
       if (data.status === 'completed') {
         generating.value = false
-        fontReady.value = data.font_ready
         if (pollTimer) clearInterval(pollTimer)
         ElMessage.success('字体生成完成！')
+        completed.value = true
+        startCountdown()
       } else if (data.status === 'failed') {
         generating.value = false
         if (pollTimer) clearInterval(pollTimer)
@@ -166,6 +170,7 @@ const handleGenerate = async () => {
   generating.value = true
   progress.value = 0
   statusMessage.value = '准备训练数据...'
+  completed.value = false
 
   try {
     await generateFont(projectId, mode.value, vqvaeEpochs.value, ldmEpochs.value, batchSize.value)
@@ -195,15 +200,5 @@ const handleGenerate = async () => {
   margin-left: 12px;
   color: #999;
   font-size: 12px;
-}
-
-.preview-controls {
-  margin-bottom: 16px;
-}
-
-.preview-frame {
-  border: 1px solid #e4e7ed;
-  border-radius: 8px;
-  overflow: hidden;
 }
 </style>

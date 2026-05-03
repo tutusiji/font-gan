@@ -20,6 +20,7 @@ class ProjectResponse(BaseModel):
     progress: float
     message: str
     uploaded_images: int
+    uploaded_filenames: list[str] = []
     recognized_chars: int
     generated_chars: int
     font_ready: bool
@@ -65,3 +66,43 @@ class CharacterListResponse(BaseModel):
 class ErrorResponse(BaseModel):
     """Error response."""
     detail: str
+
+
+class BBox(BaseModel):
+    """A bounding box for character recognition."""
+    x: int
+    y: int
+    w: int
+    h: int
+
+
+class RecognizeBatchRequest(BaseModel):
+    """Request to recognize characters in specified bounding boxes."""
+    source_image: str = Field(..., description="Source image filename")
+    boxes: list[BBox] = Field(..., description="Bounding boxes to recognize")
+
+
+class RecognizedBox(BaseModel):
+    """A recognized character in a bounding box."""
+    char: str = Field("", description="Recognized character (empty if failed)")
+    confidence: float = Field(0.0, description="Recognition confidence")
+
+
+class RecognizeBatchResponse(BaseModel):
+    """Response from batch recognition."""
+    results: list[RecognizedBox]
+
+
+class DetectedTextBox(BaseModel):
+    """A detected text region from OCR detection."""
+    x: int
+    y: int
+    w: int
+    h: int
+    text: str = ""
+    confidence: float = 0.0
+
+
+class DetectTextResponse(BaseModel):
+    """Response from text detection."""
+    boxes: list[DetectedTextBox]
