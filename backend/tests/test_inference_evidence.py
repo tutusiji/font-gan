@@ -114,6 +114,49 @@ class InferenceEvidenceTests(unittest.TestCase):
         self.assertIsNone(assessment["shape_iou_ci95"])
         self.assert_no_calibrated_style_fidelity(assessment)
 
+    def test_invalid_crops_do_not_satisfy_the_minimum_evidence_count(self):
+        samples = [(char, self.samples[char]) for char in self.labels[:4]]
+        samples.extend([
+            (self.labels[4], np.full((96, 96), 255, dtype=np.uint8)),
+            (self.labels[5], np.zeros((0, 0), dtype=np.uint8)),
+            (self.labels[6], np.zeros((96, 96), dtype=np.float32)),
+        ])
+        spy = RecordingInferenceEngine(self.engine)
+
+        assessment = assess_personal_style(spy, samples)
+
+        self.assertEqual(assessment["assessment_status"], "insufficient_data")
+        self.assertEqual(assessment["evidence_characters"], 4)
+        self.assertIsNone(assessment["shape_iou_mean"])
+        self.assertIsNone(spy.fit_samples)
+        self.assert_no_calibrated_style_fidelity(assessment)
+
+    def test_blank_duplicate_cannot_replace_valid_holdout_evidence(self):
+        baseline = assess_personal_style(self.engine, self.samples)
+        samples = [(char, np.full_like(image, 255)) for char, image in self.samples.items()]
+        samples.extend(self.samples.items())
+        spy = RecordingInferenceEngine(self.engine)
+
+        assessment = assess_personal_style(spy, samples)
+
+        self.assertEqual(assessment, baseline)
+        held_out = set(spy.inference_targets)
+        self.assertFalse(held_out.intersection(char for char, _ in spy.fit_samples))
+        self.assertEqual(len(spy.fit_samples), len(self.labels) - len(held_out))
+        for _, image in spy.fit_samples:
+            self.assertGreater(np.ptp(image), 0)
+
+    def test_unsupported_samples_are_not_passed_to_the_support_fit(self):
+        samples = list(self.samples.items()) + [("外", self.samples[self.labels[0]])]
+        spy = RecordingInferenceEngine(self.engine)
+
+        assessment = assess_personal_style(spy, samples)
+
+        self.assertEqual(assessment["assessment_status"], "estimated")
+        self.assertEqual(assessment["evidence_characters"], len(self.labels))
+        self.assertNotIn("外", {char for char, _ in spy.fit_samples})
+        self.assertEqual(len(spy.fit_samples), assessment["support_characters"])
+
     def test_held_out_character_excludes_every_duplicate_support_instance(self):
         spy = RecordingInferenceEngine(self.engine)
         repeated_samples = [

@@ -185,9 +185,10 @@ class PersonalInferenceEngine:
                 if char not in references:
                     continue
                 try:
-                    paired[char].append((self.base_engine.reference.raster(char), handwriting_mask(image)))
+                    pair = self.base_engine.reference.raster(char), handwriting_mask(image)
                 except ValueError:
                     continue
+                paired[char].append(pair)
             references = paired.keys()
             if self.geometry_mode != self._base_geometry_mode:
                 geometry = (calibrate_geometry(paired) if self.geometry_mode == "calibrated"

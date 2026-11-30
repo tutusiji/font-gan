@@ -47,6 +47,20 @@ class PersonalInferenceTests(unittest.TestCase):
                                        component_metadata_fingerprint=digest, component_strength=1,
                                        boxes_relative_to_ink=True, **kwargs)
 
+    def test_unusable_samples_do_not_leave_empty_reference_entries(self):
+        samples = {**self.samples, "丙": np.full((96, 96), 255, dtype=np.uint8),
+                   "丁": np.zeros((0, 0), dtype=np.uint8)}
+        for engine in (PersonalInferenceEngine(self.base), self.with_components()):
+            with self.subTest(components=engine.component_enabled):
+                profile = engine.fit_style(samples)
+                self.assertEqual(profile.reference_characters, ("乙", "甲"))
+                self.assertEqual(profile.unique_characters, 2)
+                path = self.root / "usable-style.json"
+                profile.save(path)
+                restored = engine.load_style(path)
+                self.assertEqual(restored.reference_characters, ("乙", "甲"))
+                self.assertIsNotNone(engine.infer(restored, "己")[0].glyph)
+
     def test_component_profile_roundtrip_preserves_pixels_and_provenance(self):
         engine = self.with_components()
         profile = engine.fit_style(self.samples)

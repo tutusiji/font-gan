@@ -35,11 +35,19 @@ def fingerprint_samples(samples: Iterable[tuple[str, np.ndarray]]) -> str:
 
 def assess_personal_style(engine, samples: Mapping[str, np.ndarray] | Iterable[tuple[str, np.ndarray]]) -> dict:
     """Estimate held-out glyph shape agreement without claiming writer-style fidelity."""
-    supplied = list(samples.items() if isinstance(samples, Mapping) else samples)
+    supplied = samples.items() if isinstance(samples, Mapping) else samples
+    usable = []
     grouped = {}
     for char, image in supplied:
-        grouped.setdefault(char, image)
-    labels = sorted(char for char in grouped if engine.supports(char))
+        if not engine.supports(char):
+            continue
+        try:
+            mask = handwriting_mask(image)
+        except ValueError:
+            continue
+        usable.append((char, image))
+        grouped.setdefault(char, mask)
+    labels = sorted(grouped)
     result = {
         "assessment_status": "insufficient_data",
         "metric": "writer_held_out_shape_iou",
@@ -61,7 +69,7 @@ def assess_personal_style(engine, samples: Mapping[str, np.ndarray] | Iterable[t
     holdout_count = max(1, min(round(len(labels) * .2), len(labels) - 2))
     held_out = sorted(random.Random(2026).sample(labels, holdout_count))
     held_set = set(held_out)
-    support = [(char, image) for char, image in supplied if char not in held_set]
+    support = [(char, image) for char, image in usable if char not in held_set]
     profile = engine.fit_style(support)
     predictions = {item.char: item.glyph for item in engine.infer(profile, held_out)}
     scores = []
@@ -70,7 +78,7 @@ def assess_personal_style(engine, samples: Mapping[str, np.ndarray] | Iterable[t
         if glyph is None:
             scores.append(0.0)
             continue
-        expected = handwriting_mask(grouped[char]) != 0
+        expected = grouped[char] != 0
         actual = np.asarray(glyph.image) < 128
         intersection = np.count_nonzero(expected & actual)
         union = np.count_nonzero(expected | actual)

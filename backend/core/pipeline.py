@@ -266,6 +266,7 @@ class FontPipeline:
 
     def _build_personal_font(self, project, mode, target_text, reference_font_path):
         from .data.charsets import get_full_charset, get_preview_charset
+        from .engines.personal_raster import handwriting_mask
         from .inference_workflow import (
             PersonalInferenceConfig, assess_profile_quality, create_inference_engine,
             report_glyph, summarize_inference,
@@ -273,6 +274,13 @@ class FontPipeline:
 
         started = time.perf_counter()
         originals = {char: info.image for char, info in project.recognized_chars.items()}
+        exportable_originals = {}
+        for char, image in originals.items():
+            try:
+                handwriting_mask(image)
+            except ValueError:
+                continue
+            exportable_originals[char] = image
         if len(originals) < 2:
             raise ValueError("至少需要两个不同的已标注汉字")
         target = "custom"
@@ -328,7 +336,7 @@ class FontPipeline:
             report_path = artifacts / "generation-report.json"
             style.save(style_path)
             build_ttf_from_images(
-                glyph_images={**originals, **{char: item.image for char, item in inferred.items()}},
+                glyph_images={**exportable_originals, **{char: item.image for char, item in inferred.items()}},
                 output_path=font_path,
                 font_name=f"Handwriting-{project.id}-{revision[:8]}",
                 family_name=project.name,

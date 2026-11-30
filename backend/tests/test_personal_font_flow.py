@@ -115,6 +115,40 @@ class PersonalFontFlowTests(unittest.TestCase):
         old_font = self.client.get(self.url + "/download", params={"revision": report["revision"]})
         self.assertEqual(old_font.content, font.content)
 
+    def test_blank_annotation_does_not_block_assessment_export_or_profile_reuse(self):
+        page = Image.new("RGB", (7 * 90, 90), "white")
+        draw = ImageDraw.Draw(page)
+        font = ImageFont.truetype(self.reference, 56)
+        boxes = []
+        for index, char in enumerate("甲乙丙丁戊己庚"):
+            if char != "庚":
+                draw.text((index * 90 + 9, 0), char, fill="black", font=font)
+            boxes.append(dict(x=index * 90, y=0, w=88, h=88, text=char, confidence=1))
+        asyncio.run(self.pipeline.process_upload(
+            self.project.id, np.asarray(page), "with-blank.png", skip_ocr=True,
+        ))
+        self.pipeline.save_annotations(self.project.id, "with-blank.png", boxes)
+
+        response = self.client.post(self.url + "/generate", json={"target_text": "林森"})
+        self.assertEqual(response.status_code, 200, response.text)
+        report = self.completed_project()["generation"]
+        assessment = report["inference"]["quality_assessment"]
+        self.assertEqual(assessment["assessment_status"], "estimated")
+        self.assertEqual(assessment["evidence_characters"], 8)
+        self.assertEqual(report["unique_samples"], 8)
+        self.assertEqual(assessment["support_characters"] + assessment["holdout_characters"], 8)
+        engine = create_inference_engine(self.reference)
+        profile = engine.load_style(self.project.style_model_path)
+        self.assertNotIn("庚", profile.reference_characters)
+        self.assertIsNotNone(engine.infer(profile, "森")[0].glyph)
+        glyphs = {glyph["char"]: glyph for glyph in report["glyphs"]}
+        self.assertFalse(glyphs["庚"]["included"])
+        exported = self.client.get(self.url + "/download")
+        self.assertEqual(exported.status_code, 200)
+        with TTFont(io.BytesIO(exported.content)) as font:
+            self.assertNotIn(ord("庚"), font.getBestCmap())
+            self.assertIn(ord("林"), font.getBestCmap())
+
     def test_target_validation_rejects_non_hanzi(self):
         response = self.client.post(self.url + "/generate", json={"target_text": "林ABC"})
         self.assertEqual(response.status_code, 422)
