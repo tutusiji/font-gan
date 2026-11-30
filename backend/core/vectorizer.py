@@ -7,9 +7,14 @@ for font outline generation.
 
 import logging
 from pathlib import Path
+from xml.etree import ElementTree
 
 import cv2
 import numpy as np
+from fontTools.misc.transform import Transform
+from fontTools.pens.recordingPen import RecordingPen
+from fontTools.pens.transformPen import TransformPen
+from fontTools.svgLib.path import parse_path
 
 logger = logging.getLogger(__name__)
 
@@ -43,35 +48,22 @@ def vectorize_image(
     """
     import vtracer
 
-    # Ensure image is in the right format
-    if len(image.shape) == 2:
-        # Grayscale - convert to RGBA (white bg, black fg)
-        h, w = image.shape
-        rgba = np.zeros((h, w, 4), dtype=np.uint8)
-        # Invert: handwritten chars should be black on white
-        rgba[:, :, 3] = 255  # Full opacity
-        # Threshold to binary
-        _, binary = cv2.threshold(image, 128, 255, cv2.THRESH_BINARY)
-        rgba[:, :, 0] = 255 - binary  # Invert for dark chars
-        rgba[:, :, 1] = 255 - binary
-        rgba[:, :, 2] = 255 - binary
-        img_bytes = rgba.tobytes()
-    elif image.shape[2] == 3:
-        # BGR to RGBA
-        rgba = cv2.cvtColor(image, cv2.COLOR_BGR2RGBA)
-        img_bytes = rgba.tobytes()
-    elif image.shape[2] == 4:
-        img_bytes = image.tobytes()
-    else:
+    if not image.size or not (image.ndim == 2 or (image.ndim == 3 and image.shape[2] in (3, 4))):
         raise ValueError(f"Unsupported image shape: {image.shape}")
 
-    h, w = image.shape[:2]
+    if colormode == "binary" and image.ndim == 2:
+        _, image = cv2.threshold(image, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        border = np.concatenate((image[0], image[-1], image[1:-1, 0], image[1:-1, -1]))
+        if np.count_nonzero(border) * 2 < border.size:
+            image = cv2.bitwise_not(image)
 
-    # Vectorize
+    success, png = cv2.imencode(".png", image)
+    if not success:
+        raise ValueError("Could not encode glyph image")
+
     svg_str = vtracer.convert_raw_image_to_svg(
-        img_bytes,
-        img_width=w,
-        img_height=h,
+        png.tobytes(),
+        img_format="png",
         colormode=colormode,
         hierarchical=hierarchical,
         mode=mode,
@@ -124,34 +116,29 @@ def vectorize_batch(
 
 
 def svg_to_glyph_outline(svg_str: str) -> list[list[tuple[float, float]]]:
-    """
-    Parse SVG paths to extract glyph outlines for fonttools.
-
-    Returns list of contours, each contour is a list of (x, y) points.
-    """
-    import re
+    """Read VTracer polygon contours, retaining their positions and winding."""
+    pen = RecordingPen()
+    svg = ElementTree.fromstring(svg_str)
+    for path in svg.findall(".//{*}path"):
+        path_pen = pen
+        transform = path.get("transform")
+        if transform:
+            if not transform.startswith("translate(") or not transform.endswith(")"):
+                raise ValueError(f"Unsupported SVG transform: {transform}")
+            offsets = transform.removeprefix("translate(").removesuffix(")")
+            x, *y = map(float, offsets.replace(",", " ").split())
+            path_pen = TransformPen(pen, Transform().translate(x, *y))
+        parse_path(path.attrib["d"], path_pen)
 
     contours = []
-
-    # Simple SVG path parser for M (moveTo) and L (lineTo) commands
-    # This handles polygon mode output from vtracer
-    path_pattern = re.compile(r'd="([^"]+)"')
-    for match in path_pattern.finditer(svg_str):
-        path_d = match.group(1)
-
-        current_contour = []
-        for cmd_match in re.finditer(r'([ML])\s*([\d.]+)[,\s]+([\d.]+)', path_d):
-            cmd = cmd_match.group(1)
-            x = float(cmd_match.group(2))
-            y = float(cmd_match.group(3))
-
-            if cmd == "M" and current_contour:
-                contours.append(current_contour)
-                current_contour = []
-
-            current_contour.append((x, y))
-
-        if current_contour:
-            contours.append(current_contour)
-
+    contour = []
+    for command, points in pen.value:
+        if command in ("moveTo", "lineTo"):
+            contour.append(points[0])
+        elif command in ("closePath", "endPath"):
+            if len(contour) >= 3:
+                contours.append(contour)
+            contour = []
+        else:
+            raise ValueError("Glyph vectorization requires polygon or pixel paths")
     return contours

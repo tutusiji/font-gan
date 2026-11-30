@@ -1,59 +1,55 @@
 <template>
-  <el-container class="app-container">
-    <el-header class="app-header">
-      <h1 @click="$router.push('/')">手写字体生成器</h1>
-      <span class="subtitle">上传手写照片，生成专属字体</span>
-    </el-header>
-    <el-main class="app-main">
+  <template v-if="isEditor">
+    <router-view />
+  </template>
+  <div v-else class="app-shell">
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
+    <header class="app-header">
+      <div class="app-header-inner">
+        <router-link class="brand" to="/" aria-label="笔迹工坊首页">
+          <span class="brand-mark" aria-hidden="true">字</span>
+          <span>笔迹工坊</span>
+        </router-link>
+
+        <nav v-if="activeStep" class="workflow" aria-label="制作进度">
+          <ol>
+            <li
+              v-for="(step, index) in steps"
+              :key="step"
+              :class="{ current: activeStep === index + 1, completed: activeStep > index + 1 }"
+              :aria-current="activeStep === index + 1 ? 'step' : undefined"
+            >
+              <span class="step-number" aria-hidden="true">{{ activeStep > index + 1 ? '✓' : index + 1 }}</span>
+              <span>{{ step }}</span>
+            </li>
+          </ol>
+        </nav>
+        <div v-else class="home-nav">
+          <router-link class="home-cases" :to="{ name: 'Home', hash: '#cases' }">案例</router-link>
+          <router-link class="home-help" :to="{ name: 'Home', hash: '#how-it-works' }">使用流程</router-link>
+          <router-link class="button button-primary header-action" :to="{ name: 'Home', hash: '#create-project' }">开始制作 <span aria-hidden="true">↗</span></router-link>
+        </div>
+      </div>
+      <div v-if="activeStep" class="mobile-workflow" aria-label="制作进度">
+        <span>第 {{ activeStep }} / {{ steps.length }} 步</span>
+        <strong>{{ steps[activeStep - 1] }}</strong>
+      </div>
+    </header>
+    <main id="main-content" class="app-main" tabindex="-1">
       <router-view />
-    </el-main>
-  </el-container>
+    </main>
+  </div>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
+import { useRoute } from 'vue-router'
+
+const route = useRoute()
+const isEditor = computed(() => route.name === 'Characters')
+const steps = ['上传照片', '核对字形', '生成字体', '预览与下载']
+const stepByRoute: Record<string, number> = { Upload: 1, Characters: 2, Preview: 3, Download: 4 }
+const activeStep = computed(() => stepByRoute[String(route.name)] ?? 0)
 </script>
 
-<style>
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
-}
-
-body {
-  font-family: 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  background: #f5f7fa;
-}
-
-.app-container {
-  min-height: 100vh;
-}
-
-.app-header {
-  background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-  color: white;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 0 32px;
-  height: 64px;
-}
-
-.app-header h1 {
-  font-size: 22px;
-  cursor: pointer;
-  font-weight: 600;
-}
-
-.app-header .subtitle {
-  font-size: 14px;
-  opacity: 0.85;
-}
-
-.app-main {
-  max-width: 1200px;
-  margin: 0 auto;
-  padding: 24px 32px;
-  width: 100%;
-}
-</style>
+<style src="./styles.css"></style>

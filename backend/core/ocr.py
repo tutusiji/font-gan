@@ -5,8 +5,11 @@ Handles both text-line detection and character-level recognition.
 """
 
 import logging
+from bisect import bisect_right
+from collections.abc import Sequence
+from copy import copy
 from dataclasses import dataclass
-from pathlib import Path
+from threading import Lock
 
 import cv2
 import numpy as np
@@ -49,28 +52,72 @@ class CharacterInfo:
     bbox: tuple  # (x, y, w, h)
 
 
+@dataclass(frozen=True)
+class AlignedCharacter:
+    """One decoded token with its horizontal position in the input image."""
+
+    char: str
+    x: float
+    confidence: float  # PaddleOCR's confidence for the complete line
+
+
+def align_characters_to_cells(
+    tokens: Sequence[AlignedCharacter], cell_bounds: Sequence[tuple[float, float]],
+) -> list[AlignedCharacter | None]:
+    """Assign tokens to ordered, occupied cell intervals [left, right) in pixels."""
+    candidates: list[list[AlignedCharacter]] = [[] for _ in cell_bounds]
+    starts = [left for left, _ in cell_bounds]
+    for token in tokens:
+        index = bisect_right(starts, token.x) - 1
+        if index >= 0 and token.x < cell_bounds[index][1]:
+            candidates[index].append(token)
+
+    aligned = []
+    for group in candidates:
+        # A quote can share a grid cell with a Hanzi. Competing Hanzi require review.
+        preferred = [token for token in group if _is_chinese(token.char)] or group
+        aligned.append(preferred[0] if len(preferred) == 1 else None)
+    return aligned
+
+
+def _all_ctc_positions(text, selection):
+    """Keep punctuation and Latin tokens normally skipped by Paddle's word grouping."""
+    return [list(text)], [np.flatnonzero(selection).tolist()], ["tokens"]
+
+
 class OCRService:
     """PaddleOCR service for Chinese text detection and recognition."""
 
-    def __init__(self, lang: str = "ch"):
+    def __init__(self, lang: str = "ch", *, cpu_threads: int | None = None,
+                 isolated_glyphs: bool = False):
         self.lang = lang
+        self._cpu_threads = cpu_threads
+        self._isolated_glyphs = isolated_glyphs
         self._ocr = None
+        self._aligned_recognizer = None
+        self._predictor_lock = Lock()
 
     def _get_ocr(self):
         """Lazy initialize PaddleOCR to avoid slow startup."""
         if self._ocr is None:
             from paddleocr import PaddleOCR
+            options = {}
+            if self._cpu_threads is not None:
+                options["cpu_threads"] = self._cpu_threads
+            if self._isolated_glyphs:
+                options.update(enable_mkldnn=True, rec_image_shape="3,48,80", rec_batch_num=16)
             self._ocr = PaddleOCR(
-                use_angle_cls=True,
+                use_angle_cls=not self._isolated_glyphs,
                 lang=self.lang,
                 show_log=False,
+                **options,
             )
         return self._ocr
 
     def detect_text(self, image: np.ndarray) -> list[TextRegion]:
         """Detect text regions in an image. Returns list of bounding boxes."""
-        ocr = self._get_ocr()
-        results = ocr.ocr(image, cls=True)
+        with self._predictor_lock:
+            results = self._get_ocr().ocr(image, cls=True)
 
         regions = []
         if results and results[0]:
@@ -81,6 +128,66 @@ class OCRService:
                 regions.append(TextRegion(bbox=bbox, text=text, confidence=confidence))
 
         return regions
+
+    def recognize_crop(self, image: np.ndarray) -> tuple[str, float] | None:
+        """Recognize a crop that already defines the text region."""
+        if image.size == 0:
+            return None
+
+        with self._predictor_lock:
+            ocr = self._get_ocr()
+            results = ocr.ocr(image, det=False, cls=not self._isolated_glyphs)
+        if not results or not results[0]:
+            return None
+
+        text, confidence = results[0][0]
+        # PaddleOCR only applies its confidence cutoff when detection is active.
+        if text and confidence >= ocr.drop_score:
+            return text, float(confidence)
+        return None
+
+    def recognize_crops(self, images: list[np.ndarray]) -> list[tuple[str, float] | None]:
+        """Recognize preselected, nonempty BGR crops in one Paddle batch."""
+        if not images:
+            return []
+        with self._predictor_lock:
+            ocr = self._get_ocr()
+            (results,) = ocr.ocr(images, det=False, cls=not self._isolated_glyphs)
+        if len(results) != len(images):
+            raise ValueError("OCR returned an unexpected number of glyphs")
+        return [(text, float(confidence)) if text and confidence >= ocr.drop_score else None
+                for text, confidence in results]
+
+    def recognize_aligned_line(self, image: np.ndarray) -> list[AlignedCharacter]:
+        """Recognize an upright horizontal row without detection or rotation."""
+        if image.size == 0:
+            return []
+
+        row = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR) if image.ndim == 2 else image
+        with self._predictor_lock:
+            if self._aligned_recognizer is None:
+                # Share the predictor but keep the usual recognition output unchanged.
+                recognizer = copy(self._get_ocr().text_recognizer)
+                recognizer.return_word_box = True
+                recognizer.postprocess_op = copy(recognizer.postprocess_op)
+                recognizer.postprocess_op.get_word_info = _all_ctc_positions
+                self._aligned_recognizer = recognizer
+            records, _ = self._aligned_recognizer([row])
+
+        if not records or not records[0][0]:
+            return []
+        _, confidence, (steps, groups, columns, _) = records[0]
+        if steps <= 0 or not 0 <= confidence <= 1:
+            return []
+
+        width = row.shape[1]
+        return [
+            AlignedCharacter(char, (column + 0.5) * width / steps, float(confidence))
+            for group, positions in zip(groups, columns, strict=True)
+            for char, column in zip(group, positions, strict=True)
+            # PaddleOCR scales steps to the unpadded part of the recognizer input.
+            if 0 <= column + 0.5 < steps
+        ]
 
     def recognize_characters(self, image: np.ndarray, source_name: str = "") -> list[CharacterInfo]:
         """

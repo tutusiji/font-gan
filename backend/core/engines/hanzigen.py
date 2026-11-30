@@ -14,6 +14,7 @@ IMPORTANT: HanziGen requires per-font training. The workflow is:
 from __future__ import annotations
 
 import logging
+import shutil
 import sys
 from pathlib import Path
 from typing import Callable
@@ -101,8 +102,6 @@ class HanziGenEngine(BaseFontEngine):
         """
         target_dir = output_dir / "target"
         ref_dir = output_dir / "reference"
-        target_dir.mkdir(parents=True, exist_ok=True)
-        ref_dir.mkdir(parents=True, exist_ok=True)
 
         # Find reference font
         if reference_font_path is None:
@@ -112,6 +111,12 @@ class HanziGenEngine(BaseFontEngine):
             raise FileNotFoundError(
                 "No reference font found. Please provide a TTF font path."
             )
+
+        # Training reuses output_dir; never leave removed characters in the dataset.
+        for directory in (target_dir, ref_dir):
+            if directory.exists():
+                shutil.rmtree(directory)
+            directory.mkdir(parents=True, exist_ok=True)
 
         for char, img in handwriting_images.items():
             code = ord(char)
@@ -155,11 +160,11 @@ class HanziGenEngine(BaseFontEngine):
         Returns:
             Path to the trained LDM checkpoint
         """
-        from models import LDM
-        from configs.vqvae_config import VQVAEModelConfig, VQVAETrainingConfig
-        from configs.ldm_config import (
-            LDMModelConfig, LDMTrainingConfig, LDMDatasetConfig,
-        )
+        if not self._loaded:
+            self.load_model()
+
+        from configs.vqvae_config import VQVAETrainingConfig
+        from configs.ldm_config import LDMTrainingConfig
 
         device = torch.device(self.device)
         output_dir = Path(output_dir)
@@ -167,7 +172,6 @@ class HanziGenEngine(BaseFontEngine):
 
         # Phase 1: Train VQ-VAE
         logger.info("Phase 1: Training VQ-VAE...")
-        vqvae_config = VQVAEModelConfig()
         vqvae_train_config = VQVAETrainingConfig()
         vqvae_train_config.num_epochs = vqvae_epochs
         vqvae_train_config.batch_size = batch_size
@@ -176,7 +180,7 @@ class HanziGenEngine(BaseFontEngine):
         self._train_vqvae(
             target_dir=target_dir,
             reference_dir=reference_dir,
-            config=vqvae_config,
+            config=self._vqvae_config,
             train_config=vqvae_train_config,
             device=device,
             progress_callback=progress_callback,
@@ -184,7 +188,6 @@ class HanziGenEngine(BaseFontEngine):
 
         # Phase 2: Train LDM
         logger.info("Phase 2: Training LDM...")
-        ldm_config = LDMModelConfig()
         ldm_train_config = LDMTrainingConfig()
         ldm_train_config.num_epochs = ldm_epochs
         ldm_train_config.batch_size = batch_size
@@ -194,8 +197,8 @@ class HanziGenEngine(BaseFontEngine):
         self._train_ldm(
             target_dir=target_dir,
             reference_dir=reference_dir,
-            vqvae_config=vqvae_config,
-            ldm_config=ldm_config,
+            vqvae_config=self._vqvae_config,
+            ldm_config=self._ldm_config,
             train_config=ldm_train_config,
             device=device,
             progress_callback=progress_callback,
@@ -211,12 +214,16 @@ class HanziGenEngine(BaseFontEngine):
         target_chars: list[str],
         params: GenerationParams | None = None,
         progress_callback: Callable | None = None,
+        *,
+        image_size: int = 512,
+        sample_steps: int | None = None,
     ) -> list[GeneratedGlyph]:
         """
         Generate characters using a trained HanziGen model.
 
         Args:
-            style: dict with keys: checkpoint_path, reference_images, output_dir
+            style: dict with checkpoint_path, reference_font_path and optional
+                pre-rendered reference_images from the same reference font.
             target_chars: Characters to generate
             params: Generation parameters
             progress_callback: Called with (current, total)
@@ -224,12 +231,15 @@ class HanziGenEngine(BaseFontEngine):
         Returns:
             List of GeneratedGlyph
         """
-        if params is None:
-            params = GenerationParams()
+        if not self._loaded:
+            self.load_model()
 
         checkpoint_path = style["checkpoint_path"]
-        reference_images = style["reference_images"]
-        output_dir = Path(style["output_dir"])
+        reference_images = style.get("reference_images", {})
+        ref_font_path = style.get("reference_font_path") or self._find_system_font()
+        sample_steps = self._inference_config.sample_steps if sample_steps is None else sample_steps
+        if not 1 <= sample_steps < self._ldm_config.time_steps:
+            raise ValueError("Invalid number of HanziGen sampling steps")
 
         from models import LDM
 
@@ -248,21 +258,14 @@ class HanziGenEngine(BaseFontEngine):
         total = len(target_chars)
 
         for i, char in enumerate(target_chars):
-            # Get or render reference image
-            if char in reference_images:
-                ref_img = reference_images[char]
-            else:
-                # Render from reference font
-                ref_font_path = style.get("reference_font_path")
-                if ref_font_path:
-                    ref_img_pil = self._render_char(char, ref_font_path, (512, 512))
-                    ref_img = np.array(ref_img_pil)
-                else:
-                    # Use a blank reference
-                    ref_img = np.ones((512, 512), dtype=np.uint8) * 255
+            ref_img = reference_images.get(char)
+            if ref_img is None:
+                if ref_font_path is None:
+                    raise FileNotFoundError("No reference font found. Please provide a TTF font path.")
+                ref_img = np.array(self._render_char(char, ref_font_path, (image_size, image_size)))
 
             # Generate
-            generated = self._generate_single(ldm, ref_img, device)
+            generated = self._generate_single(ldm, ref_img, device, image_size, sample_steps)
             results.append(GeneratedGlyph(
                 char=char,
                 unicode_code=ord(char),
@@ -284,13 +287,14 @@ class HanziGenEngine(BaseFontEngine):
 
     @torch.no_grad()
     def _generate_single(
-        self, ldm, ref_img: np.ndarray, device: torch.device
+        self, ldm, ref_img: np.ndarray, device: torch.device, image_size: int, sample_steps: int,
     ) -> np.ndarray:
         """Generate a single character image from reference."""
-        # Prepare reference image tensor [1, 1, H, W]
-        ref_pil = Image.fromarray(ref_img).convert("L").resize((512, 512))
-        ref_tensor = torch.from_numpy(np.array(ref_pil)).float().div(255.0)
-        ref_tensor = ref_tensor.unsqueeze(0).unsqueeze(0).to(device)
+        from datasets.image_dataset import create_transform
+
+        # Match the training dataset's grayscale and [-1, 1] normalization.
+        reference = Image.fromarray(ref_img).convert("L").resize((image_size, image_size))
+        ref_tensor = create_transform(normalize=True)(reference).unsqueeze(0).to(device)
 
         # Encode reference to latent
         ref_latent = ldm._encode_to_latent(ref_tensor)
@@ -303,7 +307,7 @@ class HanziGenEngine(BaseFontEngine):
         latents = ldm._denoise_using_ddim(
             latents=latents,
             ref_latents=ref_latent,
-            sample_steps=self._inference_config.sample_steps,
+            sample_steps=sample_steps,
         )
 
         # Decode
@@ -320,18 +324,14 @@ class HanziGenEngine(BaseFontEngine):
         """Train VQ-VAE model."""
         from models.vqvae.vqvae import VQVAE
         from datasets.image_dataset import PairedGlyphImageDataset
-        from torch.utils.data import DataLoader, random_split
+        from torch.utils.data import DataLoader
 
         model = VQVAE(model_config=config, device=device).to(device)
 
         # Load dataset
         dataset = PairedGlyphImageDataset(target_dir, reference_dir)
-        train_size = int(0.8 * len(dataset))
-        val_size = len(dataset) - train_size
-        train_set, val_set = random_split(dataset, [train_size, val_size])
-
         train_loader = DataLoader(
-            train_set, batch_size=train_config.batch_size, shuffle=True
+            dataset, batch_size=train_config.batch_size, shuffle=True
         )
 
         optimizer = torch.optim.Adam(model.parameters(), lr=train_config.learning_rate)
@@ -372,7 +372,7 @@ class HanziGenEngine(BaseFontEngine):
         """Train LDM model."""
         from models import LDM
         from datasets.image_dataset import PairedGlyphImageDataset
-        from torch.utils.data import DataLoader, random_split
+        from torch.utils.data import DataLoader
 
         ldm = LDM(
             vqvae_model_config=vqvae_config,
@@ -386,12 +386,8 @@ class HanziGenEngine(BaseFontEngine):
 
         # Load dataset
         dataset = PairedGlyphImageDataset(target_dir, reference_dir)
-        train_size = int(0.8 * len(dataset))
-        val_size = len(dataset) - train_size
-        train_set, val_set = random_split(dataset, [train_size, val_size])
-
         train_loader = DataLoader(
-            train_set, batch_size=train_config.batch_size, shuffle=True
+            dataset, batch_size=train_config.batch_size, shuffle=True
         )
 
         optimizer = torch.optim.Adam(ldm.parameters(), lr=train_config.learning_rate)
@@ -432,13 +428,22 @@ class HanziGenEngine(BaseFontEngine):
         logger.info(f"LDM saved to {train_config.model_save_path}")
 
     def _resize_to_standard(self, img: np.ndarray, size: tuple) -> np.ndarray:
-        """Resize image to standard size with padding."""
-        h, w = img.shape[:2]
-        scale = min(size[0] / w, size[1] / h) * 0.9
-        new_w, new_h = int(w * scale), int(h * scale)
-        resized = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        """Turn a zero-padded grayscale annotation into dark ink on white."""
+        x, y, w, h = cv2.boundingRect(img)
+        if w == 0 or h == 0:
+            raise ValueError("The handwriting sample is blank")
+        crop = img[y:y + h, x:x + w]
+        _, ink = cv2.threshold(crop, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+        x, y, w, h = cv2.boundingRect(ink)
+        if w == 0 or h == 0:
+            raise ValueError("The handwriting sample is blank")
 
-        canvas = np.ones(size, dtype=np.uint8) * 255
+        scale = min(size[0] / w, size[1] / h) * 0.8
+        new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
+        glyph = 255 - ink[y:y + h, x:x + w]
+        resized = cv2.resize(glyph, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        canvas = np.full((size[1], size[0]), 255, dtype=np.uint8)
         x_off = (size[0] - new_w) // 2
         y_off = (size[1] - new_h) // 2
         canvas[y_off:y_off + new_h, x_off:x_off + new_w] = resized

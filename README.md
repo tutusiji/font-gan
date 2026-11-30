@@ -1,15 +1,15 @@
 # 手写字体生成器 (Handwriting Font Generator)
 
-上传手写中文照片，自动识别文字，生成专属手写字体包（TTF）。支持两阶段流程：先生成 300 字预览，满意后生成完整 6763 字。
+上传中文手写照片，确认单字标注，再生成可下载的 TTF。原稿里的字保留其轮廓。目标字表中未写过的字使用参考字形和个人笔迹参数生成，导出报告会逐字标出原笔迹、待核对补字和缺字。
 
 ## 功能特性
 
 - **照片识别**：PaddleOCR 自动检测、分割、识别手写汉字
 - **双模式分割**：自动识别田字格/米字格纸张 vs 自由书写白纸
-- **双引擎生成**：HanziGen（默认，Apache 2.0）+ FontDiffuser（高质量，非商业许可）
-- **两阶段流程**：先 300 字预览 → 满意后 6763 字完整字体包
-- **手动修正**：支持对 OCR 识别结果逐字修正
-- **参数调整**：笔画粗细、平滑度等可调
+- **个人笔迹**：从多张原稿及重复书写实例提取可复用的风格配置。
+- **生成范围**：常用字预览、自选汉字或 GB2312 目标字表。结果按 TTF 实际覆盖统计。
+- **逐图标注**：支持画框、识别框内文字、手动修正与保存，刷新后恢复当前照片的标注
+- **方格作文标注**：定位横排作文格，按整行识别并将结果对齐到有字的格子
 - **TTF 输出**：生成标准 TrueType 字体，可安装到 Windows/Mac 使用
 
 ## 技术架构
@@ -26,8 +26,7 @@
                     │              │
                     │  PaddleOCR   │  文字检测 + 识别
                     │  OpenCV      │  图像预处理 + 单字分割
-                    │  HanziGen    │  字体生成（默认）
-                    │  FontDiffuser│  字体生成（可选）
+                    │  个人笔迹模型 │  原稿提取与条件补字
                     │  vtracer     │  PNG → SVG 矢量化
                     │  fonttools   │  SVG → TTF 打包
                     └──────────────┘
@@ -37,16 +36,15 @@
 
 | 模块 | 方案 | 说明 |
 |------|------|------|
-| OCR + 文字检测 | PaddleOCR PP-OCRv5 | 中文识别最强，Apache 2.0 |
+| OCR + 文字检测 | PaddleOCR 2.10 / PP-OCRv4 | CPU 中文识别，Apache 2.0 |
 | 单字分割 | OpenCV | 支持自由书写 + 田字格双模式 |
 | 图像预处理 | OpenCV + NumPy | CLAHE 对比度、去噪、自适应二值化 |
-| 字体生成（默认） | HanziGen | VQ-VAE + U-Net DDIM，4GB VRAM，Apache 2.0 |
-| 字体生成（可选） | FontDiffuser | UNet + DPM-Solver++，AAA 2024 SOTA |
+| 字体生成 | OpenCV + PyTorch | 默认在 CPU 上拟合字形比例、倾斜与笔画粗细。配置共享权重后叠加学得的局部形变。 |
 | 矢量化 | vtracer | Python 原生，O(n) 复杂度 |
 | TTF 打包 | fonttools | 纯 Python，无需 FontForge |
 | 后端框架 | FastAPI + uvicorn | 异步 API，自动文档 |
 | 前端框架 | Vue 3 + Vite + Element Plus | TypeScript，中文生态 |
-| 数据库 | SQLite (aiosqlite) | 轻量，无需额外服务 |
+| 存储 | 本地文件 | 字形、TTF、笔迹配置和报告写入磁盘，当前的项目状态由服务进程维护。 |
 
 ### 核心 Pipeline
 
@@ -63,11 +61,11 @@
     ↓
 [文字识别] PaddleOCR CRNN → 标注每个字的 Unicode
     ↓
-[风格提取] CNN 提取手写风格特征向量
+[风格提取] 多张原稿 → 模板对齐 → 可复用的个人笔迹参数
     ↓
 [字形生成]
-  ├─ HanziGen: VQ-VAE 编码 → U-Net DDIM 去噪 → 解码
-  └─ FontDiffuser: Style Encoder → DPM-Solver++ 扩散 → 解码
+  ├─ 已写字保留原笔迹
+  └─ 未写字由参考骨架和个人风格生成，保留待核对标记
     ↓
 [矢量化] vtracer 将 PNG 转为 SVG 路径
     ↓
@@ -103,7 +101,8 @@ font-gen/
 │   │   └── engines/
 │   │       ├── __init__.py
 │   │       ├── base.py             # 生成引擎抽象基类
-│   │       ├── hanzigen.py         # HanziGen 引擎封装
+│   │       ├── personal.py        # 个人风格拟合与共享变形模型
+│   │       ├── hanzigen.py         # HanziGen 历史实验
 │   │       └── fontdiffuser.py     # FontDiffuser 引擎封装
 │   ├── data/
 │   │   ├── __init__.py
@@ -150,21 +149,13 @@ py -3.12 -m venv venv
 # 3. 安装 PyTorch（根据你的 CUDA 版本）
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 
-# 4. 安装 PaddlePaddle
-pip install paddlepaddle-gpu -i https://mirror.baidu.com/pypi/simple
-
-# 5. 安装其他依赖
+# 4. 安装后端依赖（含 CPU 版 PaddlePaddle）
 pip install -r requirements.txt
 
-# 6. 克隆字体生成引擎
-cd D:\CodeLab\font-gen
-git clone https://github.com/wangwenho/HanziGen.git
-
-# 7. 启动后端
-cd backend
+# 5. 启动后端
 python main.py
 
-# 8. 另开终端，启动前端
+# 6. 另开终端，启动前端
 cd D:\CodeLab\font-gen\frontend
 npm install
 npm run dev
@@ -179,21 +170,49 @@ npm run dev
 | POST | `/api/projects` | 创建字体项目 |
 | GET | `/api/projects/{id}` | 获取项目状态 |
 | POST | `/api/projects/{id}/upload` | 上传手写照片（支持多张） |
+| GET | `/api/projects/{id}/annotations?source_image=文件名` | 读取单张照片的完整标注 |
+| PUT | `/api/projects/{id}/annotations` | 保存单张照片的完整标注，`boxes: []` 可清空该图 |
+| POST | `/api/projects/{id}/recognize-batch` | 识别已画框的文字并保存结果 |
+| POST | `/api/projects/{id}/recognize-grid` | 检测横排方格并返回待复核的标注候选 |
 | POST | `/api/projects/{id}/generate` | 触发字体生成 |
-| GET | `/api/projects/{id}/characters` | 获取已识别字符列表 |
+| GET | `/api/projects/{id}/characters` | 获取项目中按字符去重的训练样本 |
 | PUT | `/api/projects/{id}/characters` | 修正识别结果 |
 | GET | `/api/projects/{id}/preview` | 获取字体预览 HTML |
 | GET | `/api/projects/{id}/download` | 下载 TTF 文件 |
-| DELETE | `/api/projects/{id}` | 删除项目 |
+| POST | `/api/projects/{id}/review-export` | 按核对结果剔除或恢复补字，发布新的 TTF 版本 |
+| GET | `/api/projects/{id}/style-model` | 下载个人笔迹配置 |
+| GET | `/api/projects/{id}/generation-report` | 下载实际覆盖和逐字来源 |
 
 ## 使用流程
 
 1. **创建项目** — 输入项目名称
 2. **上传照片** — 拖拽或选择手写文字照片（支持多张）
-3. **检查识别** — 查看 OCR 识别结果，手动修正错误
-4. **生成预览** — 选择引擎，生成 300 字预览字体
-5. **调整参数** — 不满意可调整参数重新生成，或切换引擎对比
-6. **下载字体** — 满意后生成完整 6763 字 TTF，安装使用
+3. **标注文字** — 自由书写可画框后手动输入或识别文字。横排作文可选择「方格作文」，指定格线颜色、行间空白以及作文区四角，再检查识别候选。点击「保存标注」保存当前照片，切换照片时也会保存修改。
+4. **生成预览** — 保存至少两个不同的有效汉字，选择常用字、自选汉字或扩展字集。增加高质量且结构各异的原稿，可为拟合提供更多证据。
+5. **核对结果** — 用实际 TTF 试写文案，逐字剔除或恢复补字，再保存修订版本。
+6. **下载产物** — 保存 TTF、可复用的个人笔迹配置及逐字报告。
+
+## 共享模型训练
+
+默认使用几何拟合。共享 PyTorch 模型的训练入口已接通，真实多书写者效果与笔迹相似分需要独立数据验证。使用经授权且逐字核对的原稿训练，并按书写者隔离评估，清单格式见 [评测说明](backend/scripts/PERSONAL_STYLE_EVALUATION.md)。
+
+第三版已有真实多书写者研究权重和独立留出评测。实验设置与复现命令见 [V3 评测记录](docs/personal-handwriting-v3.md)。
+
+第四版比较同位置偏旁迁移和定向选样，研究案例可加载对照 TTF。 [V4 评测记录](docs/personal-handwriting-components.md)
+
+生成流程使用统一的个人笔迹推理内核。每个导出版本提供补字出处、偏旁参考证据和可复用的个人配置。 [推理内核与配置复用](docs/personal-inference-kernel.md)
+
+```powershell
+.\venv\Scripts\python.exe -X utf8 backend/scripts/train_personal_style.py --writer-manifest D:/samples/writer-a.json --writer-manifest D:/samples/writer-b.json --reference-font D:/fonts/Reference.ttf --output backend/storage/shared-style.pt --epochs 30
+$env:FONTGEN_REFERENCE_FONT = 'D:/fonts/Reference.ttf'
+$env:FONTGEN_SHARED_CHECKPOINT = (Resolve-Path backend/storage/shared-style.pt).Path
+```
+
+启动后端时继承这两个环境变量加载共享权重。可通过 `FONTGEN_MODEL_DEVICE` 选择 `cpu` 或 `cuda`。共享权重、个人配置和评估须使用同一参考字体文件。
+
+## 案例字体预览
+
+首页显示 65 字的原笔迹描摹样张。留出字案例还会加载只含 16 个目标字的生成 TTF，提供逐字真迹对照及完整报告。本机演示样本来自 SCUT-HCCDoc，使用 Vite 开发服务或 `npm run preview` 读取，构建包中不含样本文件。 [复现说明](backend/scripts/PERSONAL_STYLE_EVALUATION.md) · [样本发布说明](https://github.com/HCIILAB/SCUT-HCCDoc_Dataset_Release)
 
 ## 许可证
 

@@ -4,24 +4,74 @@ API routes for the font generation service.
 
 import asyncio
 import logging
+from collections import defaultdict, deque
+from contextlib import contextmanager
 from pathlib import Path
 
 import cv2
 import numpy as np
 from fastapi import APIRouter, File, UploadFile, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+
+from core.annotations import AnnotationBusyError, validate_boxes
+from core.grid import detect_grid
+from core.ocr import _is_chinese, align_characters_to_cells
 
 from .schemas import (
     ProjectCreate, ProjectResponse, UploadResponse,
-    GenerateRequest, GenerateResponse,
+    GenerateRequest, GenerateResponse, GenerationReport, ReviewExportRequest,
     CharacterUpdate, CharacterListResponse, ErrorResponse,
     RecognizeBatchRequest, RecognizeBatchResponse,
-    DetectTextResponse,
+    RecognizeGridRequest, RecognizeGridResponse,
+    DetectTextResponse, AnnotationSaveRequest, AnnotationResponse,
 )
 
 logger = logging.getLogger(__name__)
 
+
+class AnnotationRoute(APIRoute):
+    """Keep annotation validation errors directly displayable by the editor."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def handle(request):
+            try:
+                return await handler(request)
+            except RequestValidationError as e:
+                detail = "; ".join(
+                    f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+                    for error in e.errors()
+                )
+                raise HTTPException(422, detail) from e
+
+        return handle
+
+
 router = APIRouter(prefix="/api", tags=["fontgen"])
+annotation_router = APIRouter(route_class=AnnotationRoute)
+
+
+@contextmanager
+def _annotation_errors(project_id: str):
+    try:
+        yield
+    except HTTPException:
+        raise
+    except KeyError:
+        raise HTTPException(404, f"Project {project_id} not found")
+    except AnnotationBusyError as e:
+        raise HTTPException(409, str(e)) from e
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    except Exception as e:
+        logger.exception("Annotation operation failed")
+        raise HTTPException(500, str(e)) from e
+
 
 # Pipeline instance - set by main.py
 pipeline = None
@@ -75,6 +125,12 @@ async def upload_images(
 
     except KeyError:
         raise HTTPException(404, f"Project {project_id} not found")
+    except HTTPException:
+        raise
+    except AnnotationBusyError as e:
+        raise HTTPException(409, str(e)) from e
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(422, str(e)) from e
     except Exception as e:
         logger.exception("Upload failed")
         raise HTTPException(500, str(e))
@@ -82,22 +138,26 @@ async def upload_images(
 
 @router.post("/projects/{project_id}/generate", response_model=GenerateResponse)
 async def generate_font(project_id: str, req: GenerateRequest):
-    """Start font generation (trains HanziGen model then generates characters)."""
+    """Start a background personal style generation job."""
     try:
         project = pipeline.get_project(project_id)
+        pipeline.ensure_editable(project_id)
+        if len(project.recognized_chars) < 2:
+            raise ValueError("至少需要两个不同的已标注汉字")
+        # Reserve the samples before scheduling so edits cannot race startup.
+        from core.pipeline import TaskStatus
+        project.status = TaskStatus.PROCESSING
 
         # Start generation in background
         async def run_generation():
             try:
-                await pipeline.train_and_generate(
+                await pipeline.generate_personal_font(
                     project_id=project_id,
                     mode=req.mode,
-                    vqvae_epochs=req.vqvae_epochs,
-                    ldm_epochs=req.ldm_epochs,
-                    batch_size=req.batch_size,
+                    target_text=req.target_text,
                     reference_font_path=req.reference_font_path,
                 )
-            except Exception as e:
+            except Exception:
                 logger.exception("Generation failed")
 
         asyncio.create_task(run_generation())
@@ -105,11 +165,13 @@ async def generate_font(project_id: str, req: GenerateRequest):
         return GenerateResponse(
             project_id=project_id,
             status="processing",
-            message=f"Started training + generation ({req.mode} mode, {req.vqvae_epochs}+{req.ldm_epochs} epochs)",
+            message="已开始提取个人笔迹并生成未写字",
         )
 
     except KeyError:
         raise HTTPException(404, f"Project {project_id} not found")
+    except AnnotationBusyError as e:
+        raise HTTPException(409, str(e)) from e
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -140,28 +202,15 @@ async def get_character_image(project_id: str, char: str):
     try:
         project = pipeline.get_project(project_id)
 
-        if char not in project.recognized_chars:
+        char_info = project.recognized_chars.get(char)
+        if char_info is None:
             raise HTTPException(404, f"Character '{char}' not found")
 
-        # Try the pre-saved glyph file first
-        glyph_path = pipeline.glyphs_dir / project_id / f"U+{ord(char):04X}.png"
-        if glyph_path.exists():
-            return FileResponse(path=str(glyph_path), media_type="image/png")
-
-        # Fallback: crop from original image
-        char_info = project.recognized_chars[char]
-        source_path = pipeline.uploads_dir / project_id / char_info.source_image
-        if not source_path.exists():
-            raise HTTPException(404, "Source image not found")
-
-        import cv2
-        img = cv2.imread(str(source_path))
-        x, y, w, h = char_info.bbox
-        crop = img[y:y+h, x:x+w]
-
-        # Encode to PNG bytes
-        _, buf = cv2.imencode('.png', crop)
-        return Response(content=buf.tobytes(), media_type="image/png")
+        success, buf = cv2.imencode('.png', char_info.image)
+        if not success:
+            raise HTTPException(500, "Failed to encode character image")
+        return Response(content=buf.tobytes(), media_type="image/png",
+                        headers={"Cache-Control": "no-store"})
 
     except KeyError:
         raise HTTPException(404, f"Project {project_id} not found")
@@ -174,21 +223,10 @@ async def detect_text_regions(
     sensitivity: int = Query(5, ge=1, le=10, description="Detection sensitivity: 1=coarse, 10=fine"),
 ):
     """Detect individual character bounding boxes using contour analysis."""
-    try:
-        pipeline.get_project(project_id)
-        image_path = pipeline.uploads_dir / project_id / source_image
-        if not image_path.exists():
-            raise HTTPException(404, f"Image '{source_image}' not found")
-
-        img = cv2.imread(str(image_path))
-        if img is None:
-            raise HTTPException(400, "Failed to read image")
-
+    with _annotation_errors(project_id):
+        img = pipeline.get_source_image(project_id, source_image)
         detected = _detect_char_boxes(img, sensitivity)
         return {"boxes": detected}
-
-    except KeyError:
-        raise HTTPException(404, f"Project {project_id} not found")
 
 
 def _detect_char_boxes(img: np.ndarray, sensitivity: int = 5) -> list[dict]:
@@ -323,143 +361,166 @@ def _merge_boxes(boxes: list[list[int]], dist: int) -> list[list[int]]:
 @router.get("/projects/{project_id}/source-image")
 async def get_source_image(project_id: str, filename: str = Query(...)):
     """Get an uploaded source image."""
-    try:
-        pipeline.get_project(project_id)
-        image_path = pipeline.uploads_dir / project_id / filename
-        if not image_path.exists():
-            raise HTTPException(404, f"Image '{filename}' not found")
-        return FileResponse(path=str(image_path), media_type="image/png")
-    except KeyError:
-        raise HTTPException(404, f"Project {project_id} not found")
+    with _annotation_errors(project_id):
+        image_path = pipeline.get_source_image_path(project_id, filename)
+        return FileResponse(path=image_path, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/projects/{project_id}/recognize-batch", response_model=RecognizeBatchResponse)
+@annotation_router.get("/projects/{project_id}/annotations", response_model=AnnotationResponse)
+async def get_annotations(project_id: str, source_image: str = Query(...)):
+    """Read all saved boxes for one uploaded source image."""
+    with _annotation_errors(project_id):
+        return pipeline.get_annotations(project_id, source_image)
+
+
+@annotation_router.put("/projects/{project_id}/annotations", response_model=AnnotationResponse)
+async def save_annotations(project_id: str, req: AnnotationSaveRequest):
+    """Validate and replace a source's complete annotation before returning."""
+    with _annotation_errors(project_id):
+        return pipeline.save_annotations(
+            project_id, req.source_image, [box.model_dump() for box in req.boxes],
+        )
+
+
+@annotation_router.post("/projects/{project_id}/recognize-batch", response_model=RecognizeBatchResponse)
 async def recognize_batch(project_id: str, req: RecognizeBatchRequest):
-    """Recognize characters in specified bounding boxes from source image."""
-    try:
-        project = pipeline.get_project(project_id)
-        image_path = pipeline.uploads_dir / project_id / req.source_image
-        if not image_path.exists():
-            raise HTTPException(404, f"Source image '{req.source_image}' not found")
-
-        img = cv2.imread(str(image_path))
-        if img is None:
-            raise HTTPException(400, "Failed to read source image")
+    """Recognize requested boxes and preserve saved labels if OCR cannot replace them."""
+    with _annotation_errors(project_id):
+        pipeline.ensure_editable(project_id)
+        img = pipeline.get_source_image(project_id, req.source_image)
+        boxes = validate_boxes([
+            dict(box.model_dump(), text="", confidence=0.0) for box in req.boxes
+        ], img.shape)
+        saved_boxes = defaultdict(deque)
+        for box in pipeline.get_annotations(project_id, req.source_image)["boxes"]:
+            saved_boxes[tuple(box[key] for key in ("x", "y", "w", "h"))].append(box)
 
         results = []
-        for box in req.boxes:
-            # Clamp box to image bounds
-            x = max(0, box.x)
-            y = max(0, box.y)
-            x2 = min(img.shape[1], box.x + box.w)
-            y2 = min(img.shape[0], box.y + box.h)
-
-            if x2 <= x or y2 <= y:
-                results.append({"char": "", "confidence": 0.0})
-                continue
-
-            crop = img[y:y2, x:x2]
-
-            # Run OCR on the cropped region
+        successful_calls = 0
+        for box in boxes:
+            bbox = tuple(box[key] for key in ("x", "y", "w", "h"))
+            x, y, w, h = bbox
+            previous = saved_boxes.get(bbox)
+            result = {"char": "", "confidence": 0.0}
+            if previous:
+                saved = previous.popleft()
+                result = {"char": saved["text"], "confidence": saved["confidence"]}
             try:
-                regions = pipeline._ocr.detect_text(crop)
-                if regions:
-                    # Take the first recognized text
-                    text = regions[0].text
-                    conf = regions[0].confidence
-                    # Extract only Chinese characters
-                    chinese_chars = [c for c in text if _is_chinese(c)]
-                    if chinese_chars:
-                        results.append({"char": chinese_chars[0], "confidence": round(conf, 3)})
-                    else:
-                        results.append({"char": "", "confidence": 0.0})
-                else:
-                    results.append({"char": "", "confidence": 0.0})
+                recognized = pipeline._ocr.recognize_crop(img[y:y + h, x:x + w])
+                if recognized:
+                    text, confidence = recognized
+                    char = next((c for c in text if _is_chinese(c)), "")
+                    if char:
+                        if not 0 <= confidence <= 1:
+                            raise ValueError("Invalid OCR confidence")
+                        result = {"char": char, "confidence": round(float(confidence), 3)}
+                successful_calls += 1
             except Exception as e:
-                logger.warning(f"OCR failed for box ({box.x},{box.y},{box.w},{box.h}): {e}")
-                results.append({"char": "", "confidence": 0.0})
-
-        # Update project recognized_chars with the new results
-        for i, (box, res) in enumerate(zip(req.boxes, results)):
-            if res["char"]:
-                from core.ocr import CharacterInfo
-                x = max(0, box.x)
-                y = max(0, box.y)
-                x2 = min(img.shape[1], box.x + box.w)
-                y2 = min(img.shape[0], box.y + box.h)
-                crop = img[y:y2, x:x2]
-                if len(crop.shape) == 3:
-                    crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-                else:
-                    crop_gray = crop
-
-                char_info = CharacterInfo(
-                    char=res["char"],
-                    unicode_code=ord(res["char"]),
-                    image=crop_gray,
-                    confidence=res["confidence"],
-                    source_image=req.source_image,
-                    bbox=(box.x, box.y, box.w, box.h),
-                )
-                project.recognized_chars[res["char"]] = char_info
-
-                # Save glyph
-                glyph_path = pipeline.glyphs_dir / project_id / f"U+{ord(res['char']):04X}.png"
-                cv2.imwrite(str(glyph_path), crop_gray)
-
+                logger.warning("OCR failed for box (%s,%s,%s,%s): %s", x, y, w, h, e)
+            box.update(text=result["char"], confidence=result["confidence"])
+            results.append(result)
+        if boxes and not successful_calls:
+            raise HTTPException(503, "OCR could not process any boxes. Saved annotations were kept.")
+        pipeline.save_annotations(project_id, req.source_image, boxes)
         return {"results": results}
 
-    except KeyError:
-        raise HTTPException(404, f"Project {project_id} not found")
+
+@annotation_router.post("/projects/{project_id}/recognize-grid", response_model=RecognizeGridResponse)
+def recognize_grid(project_id: str, req: RecognizeGridRequest):
+    """Suggest labels and source boxes for grid cells without saving them."""
+    with _annotation_errors(project_id):
+        image = pipeline.get_source_image(project_id, req.source_image)
+        grid = detect_grid(image, corners=req.corners, rule_color=req.rule_color, row_layout=req.row_layout)
+        boxes = []
+        for row in grid.rows:
+            occupied = [cell for cell in row.cells if cell.occupied]
+            if not occupied:
+                continue
+            try:
+                tokens = pipeline._ocr.recognize_aligned_line(row.original_image)
+                if not tokens:
+                    tokens = pipeline._ocr.recognize_aligned_line(row.image)
+            except Exception as e:
+                logger.exception("Grid OCR failed for project %s, row %d", project_id, row.index)
+                raise HTTPException(503, "方格文字识别暂不可用，请重试") from e
+
+            width = row.image.shape[1] / grid.columns
+            bounds = [((cell.column - 1) * width, cell.column * width) for cell in occupied]
+            labels = align_characters_to_cells(tokens, bounds)
+            for cell, label in zip(occupied, labels, strict=True):
+                x, y, w, h = cell.ink_bbox or cell.bbox
+                recognized = label is not None and _is_chinese(label.char)
+                boxes.append({
+                    "x": x, "y": y, "w": w, "h": h,
+                    "row": row.index, "column": cell.column,
+                    "text": label.char if recognized else "",
+                    "confidence": round(label.confidence, 3) if recognized else 0.0,
+                })
+        return {"rows": len(grid.rows), "columns": grid.columns, "boxes": boxes}
 
 
-def _is_chinese(char: str) -> bool:
-    code = ord(char)
-    return (0x4E00 <= code <= 0x9FFF) or (0x3400 <= code <= 0x4DBF) or (0x20000 <= code <= 0x2A6DF)
-
-
-@router.put("/projects/{project_id}/characters")
+@annotation_router.put("/projects/{project_id}/characters")
 async def update_character(project_id: str, update: CharacterUpdate):
-    """Correct a misrecognized character."""
-    try:
-        project = pipeline.get_project(project_id)
-
-        if update.char not in project.recognized_chars:
-            raise HTTPException(404, f"Character '{update.char}' not found")
-
-        # Move the character data to the corrected key
-        char_info = project.recognized_chars.pop(update.char)
-        char_info.char = update.corrected_char
-        char_info.unicode_code = ord(update.corrected_char)
-        project.recognized_chars[update.corrected_char] = char_info
-
-        # Rename glyph file
-        old_path = pipeline.glyphs_dir / project_id / f"U+{ord(update.char):04X}.png"
-        new_path = pipeline.glyphs_dir / project_id / f"U+{ord(update.corrected_char):04X}.png"
-        if old_path.exists():
-            old_path.rename(new_path)
-
+    """Correct the selected sample and its original annotation together."""
+    with _annotation_errors(project_id):
+        pipeline.correct_character(project_id, update.char, update.corrected_char)
         return {"status": "ok", "message": f"Corrected '{update.char}' → '{update.corrected_char}'"}
-    except KeyError:
-        raise HTTPException(404, f"Project {project_id} not found")
 
 
 @router.get("/projects/{project_id}/download")
-async def download_font(project_id: str):
+async def download_font(project_id: str, revision: str | None = Query(None, pattern=r"^[0-9a-f]{32}$")):
     """Download the generated TTF font file."""
     try:
         project = pipeline.get_project(project_id)
-
-        if not project.font_path or not Path(project.font_path).exists():
+        path = _generation_artifact_path(project, revision, "font_path", "personal.ttf")
+        if path is None:
             raise HTTPException(404, "Font not yet generated")
 
         return FileResponse(
-            path=project.font_path,
+            path=path,
             media_type="font/ttf",
             filename=f"{project.name}.ttf",
+            headers={"Cache-Control": "no-store"},
         )
     except KeyError:
         raise HTTPException(404, f"Project {project_id} not found")
+
+
+@router.get("/projects/{project_id}/style-model")
+async def download_style_model(project_id: str, revision: str | None = Query(None, pattern=r"^[0-9a-f]{32}$")):
+    """Download the reusable personal style profile."""
+    return _download_generation_json(project_id, revision, "style_model_path", "style.json")
+
+
+@router.get("/projects/{project_id}/generation-report")
+async def download_generation_report(project_id: str, revision: str | None = Query(None, pattern=r"^[0-9a-f]{32}$")):
+    """Download glyph provenance and the measured output counts."""
+    return _download_generation_json(project_id, revision, "generation_report_path", "generation-report.json")
+
+
+@annotation_router.post("/projects/{project_id}/review-export", response_model=GenerationReport)
+async def export_reviewed_font(project_id: str, req: ReviewExportRequest):
+    """Publish a revised TTF from the user's current exclusion list."""
+    with _annotation_errors(project_id):
+        return await pipeline.export_reviewed_font(project_id, req.revision, req.excluded_chars)
+
+
+def _generation_artifact_path(project, revision: str | None, attribute: str, filename: str):
+    path = ((pipeline.fonts_dir / project.id / revision / filename)
+            if revision else getattr(project, attribute))
+    return Path(path) if path and Path(path).is_file() else None
+
+
+def _download_generation_json(project_id: str, revision: str | None, attribute: str, filename: str):
+    try:
+        project = pipeline.get_project(project_id)
+    except KeyError:
+        raise HTTPException(404, f"Project {project_id} not found")
+    path = _generation_artifact_path(project, revision, attribute, filename)
+    if path is None:
+        raise HTTPException(404, "Generation artifact is not available")
+    return FileResponse(path=path, media_type="application/json", filename=filename,
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.get("/projects/{project_id}/preview", response_class=HTMLResponse)
@@ -472,7 +533,9 @@ async def preview_font(project_id: str, text: str = Query("", description="Previ
             raise HTTPException(404, "Font not yet generated")
 
         from core.font_builder import get_font_preview_html
-        html = get_font_preview_html(project.font_path, text)
+        html = get_font_preview_html(
+            project.font_path, text, font_url=f"/api/projects/{project_id}/download",
+        )
         return HTMLResponse(content=html)
 
     except KeyError:
@@ -484,6 +547,7 @@ async def delete_project(project_id: str):
     """Delete a project and its files."""
     try:
         project = pipeline.get_project(project_id)
+        pipeline.ensure_editable(project_id)
 
         # Clean up files
         import shutil
@@ -498,3 +562,8 @@ async def delete_project(project_id: str):
 
     except KeyError:
         raise HTTPException(404, f"Project {project_id} not found")
+    except AnnotationBusyError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+router.include_router(annotation_router)

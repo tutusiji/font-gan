@@ -3,7 +3,7 @@ Handwriting Font Generation Web Service
 
 FastAPI application that provides:
 - Image upload and OCR processing
-- Font generation using HanziGen / FontDiffuser
+- Personal style extraction and reference-conditioned glyph generation
 - TTF font output and preview
 """
 

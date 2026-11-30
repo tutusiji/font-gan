@@ -9,7 +9,8 @@
 | GPU | RTX 2080 |
 | CUDA 驱动 | 591.86 (CUDA 13.1) |
 | PyTorch | 2.6.0+cu124 |
-| PaddlePaddle | 3.3.1 (CPU) |
+| PaddlePaddle | 2.6.2（CPU） |
+| PaddleOCR | 2.10.0 |
 | Conda | 未安装，使用 venv |
 | 虚拟环境 | `backend/venv/` (Python 3.12.9) |
 
@@ -19,7 +20,7 @@
 
 | 项目 | 要求 | 说明 |
 |------|------|------|
-| Python | **3.11 或 3.12** | PaddlePaddle 不支持 3.13，需额外安装 |
+| Python | **3.11 或 3.12** | 当前 OCR 依赖支持这两个版本 |
 | Node.js | 18+ | 前端构建 |
 | CUDA | 11.8 或 12.x | 需与 PyTorch 版本匹配 |
 | 显存 | 8GB (RTX 2080) | 够用 |
@@ -118,28 +119,9 @@ python -c "import torch; print(f'PyTorch {torch.__version__}'); print(f'CUDA: {t
 
 ---
 
-## 四、安装 PaddlePaddle GPU
+## 四、安装后端依赖
 
-```powershell
-# CUDA 11.8
-pip install paddlepaddle-gpu==2.6.1 -i https://mirror.baidu.com/pypi/simple
-
-# CUDA 12.x
-pip install paddlepaddle-gpu==3.0.0 -i https://mirror.baidu.com/pypi/simple
-
-# 验证
-python -c "import paddle; print(f'PaddlePaddle {paddle.__version__}'); print(paddle.device.get_device())"
-```
-
-如果 PaddlePaddle GPU 安装失败，可以用 CPU 版本先跑通流程：
-
-```powershell
-pip install paddlepaddle -i https://mirror.baidu.com/pypi/simple
-```
-
----
-
-## 五、安装其他依赖
+依赖清单会安装 CPU 版 PaddlePaddle 和匹配的 PaddleOCR。
 
 ```powershell
 # 确保虚拟环境已激活 (venv)
@@ -161,7 +143,7 @@ pip install vtracer
 
 ---
 
-## 六、验证全部依赖
+## 五、验证全部依赖
 
 ```powershell
 python -c "
@@ -180,7 +162,7 @@ print('--- ALL CORE DEPS OK ---')
 
 ---
 
-## 七、克隆字体生成引擎
+## 六、克隆字体生成引擎
 
 ```powershell
 cd D:\CodeLab\font-gen
@@ -204,7 +186,7 @@ fontdiffuser/
 
 ---
 
-## 八、安装前端
+## 七、安装前端
 
 ```powershell
 cd D:\CodeLab\font-gen\frontend
@@ -224,7 +206,7 @@ npm install --legacy-peer-deps
 
 ---
 
-## 九、启动服务
+## 八、启动服务
 
 开两个终端窗口：
 
@@ -254,7 +236,7 @@ npm run dev
 
 ### Q: Python 3.13 能直接用吗？
 
-A: 不行。PaddlePaddle 没有 3.13 的预编译包，`pip install paddlepaddle-gpu` 会报错 `No matching distribution`。必须用 3.11 或 3.12。两个版本可以共存，互不影响。
+A: 请用 Python 3.11 或 3.12 创建项目虚拟环境。已安装的 3.13 可以与项目环境共存。
 
 ### Q: `py -3.12` 命令找不到？
 

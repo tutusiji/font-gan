@@ -32,7 +32,7 @@ CLAHE_CLIP_LIMIT = 2.0
 CLAHE_TILE_GRID = (8, 8)
 
 # Generation defaults
-DEFAULT_ENGINE = "hanzigen"  # "hanzigen" or "fontdiffuser"
+DEFAULT_ENGINE = "personal"
 PREVIEW_CHAR_COUNT = 300  # Number of chars in preview mode
 FULL_CHAR_COUNT = 6763  # GB2312 full charset
 BATCH_SIZE = 32  # GPU batch size for generation

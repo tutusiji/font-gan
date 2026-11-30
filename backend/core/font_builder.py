@@ -5,7 +5,9 @@ Assembles vectorized character outlines into a proper TrueType font file.
 """
 
 import logging
+from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 import numpy as np
 from fontTools.fontBuilder import FontBuilder
@@ -17,7 +19,6 @@ logger = logging.getLogger(__name__)
 EM_SIZE = 1000
 ASCENT = 880
 DESCENT = -120
-GLYPH_SIZE = 1000  # Glyph coordinate space
 
 
 def build_ttf(
@@ -46,92 +47,58 @@ def build_ttf(
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Character list: .notdef + space + provided characters
-    chars = sorted(glyph_outlines.keys(), key=lambda c: ord(c))
-    glyph_order = [".notdef", "space"] + [f"uni{ord(c):04X}" for c in chars]
-    char_to_glyph = {c: f"uni{ord(c):04X}" for c in chars}
-
-    # Build cmap
-    cmap = {}
-    cmap[0x0020] = "space"  # Space
-    for c in chars:
-        cmap[ord(c)] = char_to_glyph[c]
-
-    # Create font builder
-    fb = FontBuilder(em_size, isTTF=True)
-    fb.setupGlyphOrder(glyph_order)
-    fb.setupCharacterMap(cmap)
-
-    # Create glyph outlines
-    fb.setupGlyf({})  # Initialize empty
-
+    chars = sorted((char for char in glyph_outlines if char != " "), key=ord)
+    cmap = {ord(" "): "space"}
+    glyphs = {name: TTGlyphPen(None).glyph() for name in (".notdef", "space")}
     scale = em_size / source_image_size
+    ascent = round(ASCENT * em_size / EM_SIZE)
+    descent = round(DESCENT * em_size / EM_SIZE)
 
     for char in chars:
-        glyph_name = char_to_glyph[char]
-        outlines = glyph_outlines.get(char, [])
-
+        code = ord(char)
+        glyph_name = f"uni{code:04X}" if code <= 0xFFFF else f"u{code:05X}"
+        cmap[code] = glyph_name
         pen = TTGlyphPen(None)
+        for contour in glyph_outlines[char]:
+            if len(contour) < 3:
+                continue
+            # Flip the image Y axis around the font ascent.
+            scaled = [(round(x * scale), ascent - round(y * scale)) for x, y in contour]
+            pen.moveTo(scaled[0])
+            for point in scaled[1:]:
+                pen.lineTo(point)
+            pen.closePath()
+        glyphs[glyph_name] = pen.glyph()
 
-        if not outlines:
-            # Empty glyph
-            pen.moveTo((0, 0))
-            pen.endPath()
-        else:
-            for contour in outlines:
-                if len(contour) < 2:
-                    continue
-
-                # Scale coordinates from image space to font space
-                # Flip Y axis (font coordinates have Y going up)
-                scaled = [
-                    (int(x * scale), int((source_image_size - y) * scale))
-                    for x, y in contour
-                ]
-
-                pen.moveTo(scaled[0])
-                for point in scaled[1:]:
-                    pen.lineTo(point)
-                pen.closePath()
-
-        fb.glyf[glyph_name] = {
-            "numberOfContours": -1,  # Composite
-            "xMin": 0,
-            "yMin": 0,
-            "xMax": em_size,
-            "yMax": em_size,
-        }
-
-    # Setup metrics
-    metrics = {}
-    for glyph_name in glyph_order:
-        if glyph_name == ".notdef":
-            metrics[glyph_name] = (em_size, 0)
-        elif glyph_name == "space":
-            metrics[glyph_name] = (int(em_size * 0.5), 0)
-        else:
-            metrics[glyph_name] = (em_size, 0)  # Full width for CJK
-
+    fb = FontBuilder(em_size, isTTF=True)
+    fb.setupGlyphOrder(list(glyphs))
+    fb.setupCharacterMap(cmap)
+    fb.setupGlyf(glyphs)
+    metrics = {name: (em_size, getattr(glyph, "xMin", 0)) for name, glyph in glyphs.items()}
+    metrics["space"] = (em_size // 2, 0)
     fb.setupHorizontalMetrics(metrics)
+    fb.setupHorizontalHeader(ascent=ascent, descent=descent, lineGap=0)
 
-    # Setup tables
+    ps_name = "".join(c for c in font_name if c.isascii() and (c.isalnum() or c == "-"))
     fb.setupNameTable({
         "familyName": family_name,
         "styleName": "Regular",
+        "uniqueFontIdentifier": f"{font_name} Regular",
+        "fullName": f"{family_name} Regular",
+        "psName": ps_name[:63] or "HandwritingFont",
+        "version": "Version 1.0",
     })
 
-    fb.setupOs2(
-        sTypoAscender=ASCENT,
-        sTypoDescender=DESCENT,
+    fb.setupOS2(
+        version=4,
+        sTypoAscender=ascent,
+        sTypoDescender=descent,
         sTypoLineGap=0,
-        usWinAscent=ASCENT,
-        usWinDescent=abs(DESCENT),
+        usWinAscent=ascent,
+        usWinDescent=-descent,
         sxHeight=int(em_size * 0.5),
         sCapHeight=int(em_size * 0.7),
     )
-
-    fb.setupHead(unitsPerEm=em_size)
-    fb.setupHhea(ascent=ASCENT, descent=DESCENT, lineGap=0)
     fb.setupPost()
 
     # Save
@@ -172,23 +139,67 @@ def build_ttf_from_images(
             svg_str = vectorize_image(img, **vectorize_params)
             contours = svg_to_glyph_outline(svg_str)
             if contours:
-                outlines[char] = contours
+                height, width = img.shape[:2]
+                size = max(height, width)
+                offset_x = (size - width) / 2
+                offset_y = (size - height) / 2
+                outlines[char] = [
+                    [((x + offset_x) / size, (y + offset_y) / size) for x, y in contour]
+                    for contour in contours
+                ]
         except Exception as e:
             logger.warning(f"Failed to process '{char}': {e}")
 
     if not outlines:
         raise ValueError("No valid glyph outlines generated")
 
-    return build_ttf(outlines, output_path, font_name, family_name)
+    return build_ttf(outlines, output_path, font_name, family_name, source_image_size=1)
 
 
-def get_font_preview_html(ttf_path: str | Path, sample_text: str = "") -> str:
+def subset_ttf(source: Path, destination: Path, included: set[str], revision: str) -> None:
+    """Export selected code points with the original outlines and font metrics."""
+    from fontTools import subset
+    from fontTools.ttLib import TTFont
+
+    expected = set(map(ord, included)) | {32}
+    with TTFont(source) as font:
+        cmap = font.getBestCmap()
+        if not expected <= cmap.keys():
+            raise ValueError("The review list contains glyphs absent from the original TTF")
+        options = subset.Options()
+        options.no_subset_tables.append("ltag")
+        options.name_IDs = ["*"]
+        options.name_languages = ["*"]
+        selector = subset.Subsetter(options=options)
+        selector.populate(unicodes=expected)
+        selector.subset(font)
+        for record in font["name"].names:
+            # A distinct ID lets desktop apps install both versions if needed.
+            if record.nameID in (3, 6):
+                name = record.toUnicode()
+                suffix = f"-{revision[:12]}"
+                if record.nameID == 6:
+                    name = name[:63 - len(suffix)]
+                record.string = name + suffix
+        font.save(destination)
+
+    with TTFont(destination) as font:
+        cmap = font.getBestCmap()
+        if set(cmap) != expected or any(font["glyf"][cmap[ord(char)]].numberOfContours == 0
+                                       for char in included):
+            raise ValueError("The reviewed TTF does not match its glyph report")
+
+
+def get_font_preview_html(
+    ttf_path: str | Path, sample_text: str = "", *, font_url: str | None = None,
+) -> str:
     """
     Generate HTML for previewing a font using @font-face.
 
     Args:
         ttf_path: Path to the TTF file
         sample_text: Text to display (default: common Chinese characters)
+        font_url: Optional URL for serving the font to a remote browser
 
     Returns:
         HTML string
@@ -196,8 +207,8 @@ def get_font_preview_html(ttf_path: str | Path, sample_text: str = "") -> str:
     if not sample_text:
         sample_text = "天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏"
 
-    # Convert path to file:// URL
-    font_url = Path(ttf_path).as_uri()
+    sample_text = escape(sample_text)
+    font_url = quote(font_url or Path(ttf_path).resolve().as_uri(), safe="/:?#[]@!$&()*+,;=%")
 
     return f"""
     <!DOCTYPE html>
